@@ -7,7 +7,8 @@ Cisco Secure Client makes you type your password, type `push`, approve Duo, then
 click **Connect**, approve the push on your phone, and you're on.
 
 It doesn't replace Cisco Secure Client. It drives Cisco's own command-line client
-(`/opt/cisco/secureclient/bin/vpn`) in the background, so the VPN itself is still Cisco's.
+(`/opt/cisco/secureclient/bin/vpn`, or `/opt/cisco/anyconnect/bin/vpn` for the older
+AnyConnect) in the background, so the VPN itself is still Cisco's.
 
 ## What it does
 
@@ -34,15 +35,18 @@ It doesn't replace Cisco Secure Client. It drives Cisco's own command-line clien
 - The app's own network traffic is a ping to your router, to identify the network for
   auto-connect, and the daily update check, a plain request to GitHub for the latest
   release (no account, usage or network details).
-- Your username comes from Cisco Secure Client's saved settings (`~/.vpn/.anyconnect`), so
-  connect once with Cisco's app first.
+- Your username comes from Cisco's saved settings (`~/.vpn/.anyconnect`, or `~/.anyconnect`
+  for the older AnyConnect). If Cisco hasn't saved one, the app asks for it once. Change it
+  with **Set Username…**.
 
 It answers each prompt at most once. A wrong password fails instead of retrying, so it
 can't lock your account.
 
 ## Install
 
-Requires macOS 13+ (Apple Silicon or Intel) and Cisco Secure Client.
+Requires macOS 13+ (Apple Silicon or Intel) and Cisco Secure Client (or the older
+AnyConnect) from NYU IT's download. The App Store version of Cisco Secure Client doesn't
+include the command-line client, so the app can't drive it; it tells you so on Connect.
 
 1. Download `ConnectAnytime.dmg` from the
    [latest release](https://github.com/muunkk/connectanytime/releases/latest) and open it.

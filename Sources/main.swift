@@ -7,8 +7,15 @@ import Security
 import ServiceManagement
 import UserNotifications
 
-let vpnPath = "/opt/cisco/secureclient/bin/vpn"
-let ciscoGUIBundleID = "com.cisco.secureclient.gui"
+/// Where Cisco's full installer puts things: Secure Client 5, then AnyConnect 4 before it.
+let ciscoInstallDirs = ["/opt/cisco/secureclient", "/opt/cisco/anyconnect"]
+/// Cisco's command-line client, nil if there's none. The App Store version of Cisco's app
+/// doesn't include it, and it's the only way to drive the VPN.
+var vpnPath: String? {
+    ciscoInstallDirs.map { $0 + "/bin/vpn" }.first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+/// Cisco's window app: Secure Client 5, then AnyConnect 4.
+let ciscoGUIBundleIDs = ["com.cisco.secureclient.gui", "com.cisco.Cisco-AnyConnect-Secure-Mobility-Client"]
 let keychainService = "connectanytime"
 let connectTimeout: TimeInterval = 120
 let logPath = NSHomeDirectory() + "/Library/Logs/ConnectAnytime.log"
@@ -29,20 +36,32 @@ func log(_ message: String) {
 
 // MARK: - Settings (host + username from Cisco's own saved preferences)
 
+/// UserDefaults key for a username typed into this app, used before Cisco's saved one.
+let usernameKey = "username"
+
 struct Prefs {
     var host = "vpn.shanghai.nyu.edu"
-    var user = "" // read from Cisco's prefs; never hard-coded
+    var user = "" // typed into this app, else read from Cisco's prefs; never hard-coded
 
     static func load() -> Prefs {
         var p = Prefs()
-        let path = NSHomeDirectory() + "/.vpn/.anyconnect"
-        guard let xml = try? String(contentsOfFile: path, encoding: .utf8) else { return p }
-        func tag(_ name: String) -> String? {
-            guard let r = xml.range(of: "(?<=<\(name)>)[^<]+", options: .regularExpression) else { return nil }
-            return String(xml[r])
+        // Secure Client 5 saves to ~/.vpn/.anyconnect, AnyConnect 4 to ~/.anyconnect.
+        let files = [".vpn/.anyconnect", ".anyconnect"].compactMap {
+            try? String(contentsOfFile: NSHomeDirectory() + "/" + $0, encoding: .utf8)
         }
-        if let h = serverAddress(name: tag("DefaultHostName"), address: tag("DefaultHostAddress"), profiles: ciscoProfiles()) { p.host = h }
-        if let u = tag("DefaultUser") { p.user = u }
+        var foundHost = false
+        for xml in files {
+            func tag(_ name: String) -> String? {
+                guard let r = xml.range(of: "(?<=<\(name)>)[^<]+", options: .regularExpression) else { return nil }
+                let v = xml[r].trimmingCharacters(in: .whitespacesAndNewlines)
+                return v.isEmpty ? nil : v
+            }
+            if !foundHost, let h = serverAddress(name: tag("DefaultHostName"), address: tag("DefaultHostAddress"), profiles: ciscoProfiles()) {
+                p.host = h; foundHost = true
+            }
+            if p.user.isEmpty, let u = tag("DefaultUser") { p.user = u }
+        }
+        if let typed = UserDefaults.standard.string(forKey: usernameKey), !typed.isEmpty { p.user = typed }
         return p
     }
 }
@@ -68,9 +87,10 @@ func serverAddress(name: String?, address: String?, profiles: [String]) -> Strin
 
 /// VPN profiles installed by the organisation (XML), used to look up server addresses.
 func ciscoProfiles() -> [String] {
-    let dir = "/opt/cisco/secureclient/vpn/profile"
-    let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
-    return files.filter { $0.hasSuffix(".xml") }.compactMap { try? String(contentsOfFile: dir + "/" + $0, encoding: .utf8) }
+    ["/opt/cisco/secureclient/vpn/profile", "/opt/cisco/anyconnect/profile"].flatMap { dir in
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return files.filter { $0.hasSuffix(".xml") }.compactMap { try? String(contentsOfFile: dir + "/" + $0, encoding: .utf8) }
+    }
 }
 
 // MARK: - Keychain
@@ -106,7 +126,10 @@ enum Keychain {
 // MARK: - One-shot CLI calls (state, disconnect)
 
 @discardableResult
-func runVPN(_ args: [String]) -> String { run(vpnPath, args) }
+func runVPN(_ args: [String]) -> String {
+    guard let vpnPath else { return "" }
+    return run(vpnPath, args)
+}
 
 /// Cisco's state as of now, e.g. "Connected"; "Unknown" if the CLI didn't say.
 func currentVPNState() -> String { parseState(runVPN(["state"])) ?? "Unknown" }
@@ -239,6 +262,10 @@ final class ConnectSession {
         master = m
 
         let slave = FileHandle(fileDescriptor: s, closeOnDealloc: true)
+        guard let vpnPath else {
+            try? slave.close()
+            return finish(.failed("Cisco's command-line VPN client isn't installed."))
+        }
         process.executableURL = URL(fileURLWithPath: vpnPath)
         process.standardInput = slave
         process.standardOutput = slave
@@ -546,7 +573,7 @@ func formatReleaseNotes(_ markdown: String) -> NSAttributedString {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
-    let prefs = Prefs.load()
+    var prefs = Prefs.load()
     var state = "Unknown"
     var busy: String?
     var session: ConnectSession?
@@ -688,6 +715,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(autoConnectMenu())
+        add("Set Username…", #selector(setUsername))
         add("Set Password…", #selector(setPassword))
         // Connecting quits Cisco's app, which can't be open at the same time.
         add("Open Cisco Secure Client", busy == nil ? #selector(openCisco) : nil)
@@ -731,9 +759,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func connect() {
         guard busy == nil, updating == nil, !isActive else { return }
-        guard !prefs.user.isEmpty else {
-            notify("No Cisco username found", "Connect once with Cisco Secure Client so it remembers your username.")
-            return
+        guard vpnPath != nil else {
+            log("app: no Cisco command-line client in \(ciscoInstallDirs)")
+            return showMissingCLI()
+        }
+        if prefs.user.isEmpty {
+            log("app: no saved Cisco username, asking")
+            guard promptForUsername() else { return }
         }
         guard let password = Keychain.read(account: prefs.user) else {
             if promptForPassword() { connect() }
@@ -792,14 +824,54 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The CLI can't connect while the Cisco GUI is open.
     func quitCiscoGUI() {
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: ciscoGUIBundleID)
+        let apps = ciscoGUIBundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
         guard !apps.isEmpty else { return }
         apps.forEach { $0.terminate() }
         for _ in 0..<50 where apps.contains(where: { !$0.isTerminated }) { usleep(100_000) }
         log("app: Cisco GUI \(apps.allSatisfy(\.isTerminated) ? "quit" : "did NOT quit")")
     }
 
-    @objc func setPassword() { _ = promptForPassword() }
+    @objc func setUsername() { _ = promptForUsername() }
+
+    @objc func setPassword() {
+        guard !prefs.user.isEmpty || promptForUsername() else { return }
+        _ = promptForPassword()
+    }
+
+    /// Asks for the username when Cisco hasn't saved one, or to change it. Kept in
+    /// UserDefaults; it isn't secret, and the password stays in the Keychain under it.
+    func promptForUsername() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "NYU username"
+        alert.informativeText = prefs.user.isEmpty
+            ? "Cisco Secure Client hasn't saved your username. Enter the NetID you use for the VPN."
+            : "The NetID you use for the VPN."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = prefs.user
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        let entered = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !entered.isEmpty else { return false }
+        UserDefaults.standard.set(entered, forKey: usernameKey)
+        prefs.user = entered
+        log("app: username set")
+        return true
+    }
+
+    /// The App Store version of Cisco Secure Client has no command-line client to drive.
+    func showMissingCLI() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Cisco Secure Client's full installer is needed"
+        alert.informativeText = "ConnectAnytime works through the command-line VPN client that comes with "
+            + "Cisco Secure Client from NYU IT's download page. The App Store version doesn't include it. "
+            + "Install Cisco Secure Client from NYU IT, then connect again."
+        alert.runModal()
+    }
 
     func promptForPassword() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
@@ -968,7 +1040,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func openCisco() {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: ciscoGUIBundleID) {
+        if let url = ciscoGUIBundleIDs.lazy.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first {
             NSWorkspace.shared.openApplication(at: url, configuration: .init())
         }
     }
